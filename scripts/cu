@@ -1,0 +1,559 @@
+#!/usr/bin/env python3
+"""cu — 给 agent 用的 computer-use 工具（KDE Plasma 6 / Wayland）
+
+看：spectacle 截图（自动缩放 + 输出坐标换算比例）
+找：KWin 脚本枚举窗口（一次 DBus 调用，不用逐个查）
+动：ydotool（uinput，内核级注入）+ kdotool（窗口激活/查询）
+
+坐标约定：所有 x/y 都是 **逻辑像素**（kdotool 空间），与截图物理像素差一个比例，
+`cu shot` 会打印 `scale` 字段，logical = image_px * scale。
+
+用法见 `cu <cmd> -h`。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HOME = Path.home()
+SHOT_DIR = Path(os.environ.get("CU_SHOT_DIR", "/tmp/opencode/cu"))
+# session-env.sh is vendored next to this script; CU_SESSION_ENV overrides it.
+HERE = Path(__file__).resolve().parent
+SESSION_ENV = Path(os.environ.get("CU_SESSION_ENV", HERE / "session-env.sh"))
+
+
+def find_kdotool() -> Path:
+    """优先环境变量，其次 pacman 装的 /usr/bin，最后才是早期手动编译的副本。"""
+    if os.environ.get("CU_KDOTOOL"):
+        return Path(os.environ["CU_KDOTOOL"])
+    for cand in (Path("/usr/bin/kdotool"), HOME / ".local/bin/kdotool"):
+        if cand.exists():
+            return cand
+    return Path("kdotool")
+
+
+KDOTOOL = find_kdotool()
+
+# ---------------------------------------------------------------- 会话环境
+
+def session_env() -> dict:
+    """agent shell 不在图形会话里：把 plasmashell 的会话变量捞回来。"""
+    env = dict(os.environ)
+    env.setdefault("KDE_SESSION_VERSION", "6")
+    try:
+        out = subprocess.run([str(SESSION_ENV)], capture_output=True, text=True, timeout=10).stdout
+        for line in out.splitlines():
+            m = re.match(r"export ([A-Za-z_][A-Za-z0-9_]*)=(.*)", line.strip())
+            if m:
+                env[m.group(1)] = m.group(2)
+    except Exception:
+        pass
+    env.setdefault("YDOTOOL_SOCKET", f"/run/user/{os.getuid()}/.ydotool_socket")
+    return env
+
+
+ENV = session_env()
+
+
+def run(argv, *, check=True, timeout=30) -> subprocess.CompletedProcess:
+    p = subprocess.run(argv, capture_output=True, text=True, env=ENV, timeout=timeout)
+    if check and p.returncode != 0:
+        raise SystemExit(f"! {' '.join(map(str, argv))} 失败 ({p.returncode})\n{p.stdout}{p.stderr}")
+    return p
+
+
+def kd(*args, check=True) -> str:
+    return run([str(KDOTOOL), *map(str, args)], check=check).stdout.strip()
+
+
+KWIN_LIST_JS = r"""
+var out=[];
+var ws=workspace.stackingOrder;
+for (var i=0;i<ws.length;i++){
+  var w=ws[i], g=w.frameGeometry;
+  out.push({id:String(w.internalId),cls:String(w.resourceClass||""),title:String(w.caption||""),
+            x:Math.round(g.x),y:Math.round(g.y),w:Math.round(g.width),h:Math.round(g.height),
+            active:!!w.active,minimized:!!w.minimized,
+            desktop:(typeof w.desktops!=="undefined"&&w.desktops&&w.desktops.length)?String(w.desktops[0].x11DesktopNumber):"-"});
+}
+output_result(JSON.stringify(out));
+"""
+
+
+def windows() -> list[dict]:
+    raw = kd("kwinscript", "--inline", KWIN_LIST_JS)
+    start = raw.find("[")
+    if start < 0:
+        raise SystemExit(f"! 解析窗口列表失败: {raw[:300]}")
+    return json.loads(raw[start:])
+
+
+# ---------------------------------------------------------------- 屏幕几何
+
+def screen_geometry() -> tuple[int, int]:
+    """逻辑桌面总尺寸 (宽, 高)。"""
+    try:
+        info = subprocess.run(["qdbus6", "org.kde.KWin", "/KWin", "supportInformation"],
+                              capture_output=True, text=True, env=ENV, timeout=15).stdout
+    except Exception:
+        info = ""
+    maxx = maxy = 0
+    for m in re.finditer(r"Geometry:\s*(-?\d+),(-?\d+),(\d+)x(\d+)", info):
+        x, y, w, h = map(int, m.groups())
+        maxx = max(maxx, x + w)
+        maxy = max(maxy, y + h)
+    if maxx and maxy:
+        return maxx, maxy
+    return 1920, 1080  # 兜底
+
+
+# ---------------------------------------------------------------- 指针
+
+def locked() -> bool:
+    out = subprocess.run(
+        ["qdbus6", "org.freedesktop.ScreenSaver", "/ScreenSaver",
+         "org.freedesktop.ScreenSaver.GetActive"],
+        capture_output=True, text=True, env=ENV, timeout=10)
+    return out.stdout.strip().lower() == "true"
+
+
+def guard() -> None:
+    """锁屏时绝不注入输入，否则会打进密码框。"""
+    if locked():
+        raise SystemExit("! 屏幕已锁定，输入会打到锁屏界面，已中止（解锁后再试）")
+
+
+POS_RE = re.compile(r"x:\s*(-?\d+)\s*y:\s*(-?\d+)")
+
+
+def pos() -> tuple[int, int]:
+    m = POS_RE.search(kd("getmouselocation"))
+    if not m:
+        raise SystemExit("! 读不到鼠标位置")
+    return int(m.group(1)), int(m.group(2))
+
+
+def rel_move(dx: int, dy: int) -> None:
+    if dx or dy:
+        run(["ydotool", "mousemove", "--", str(dx), str(dy)])
+
+
+def move_to(tx: int, ty: int, tol: int = 2, tries: int = 8) -> tuple[int, int]:
+    """闭环移动：KWin 有指针加速，1:1 请求会被放大，所以边动边量、按实测增益修正。"""
+    guard()
+    gx = gy = 1.0
+    cx, cy = pos()
+    for _ in range(tries):
+        dx, dy = tx - cx, ty - cy
+        if abs(dx) <= tol and abs(dy) <= tol:
+            return cx, cy
+        rx = int(round(dx / gx)) if gx else dx
+        ry = int(round(dy / gy)) if gy else dy
+        if rx == 0 and dx != 0:
+            rx = 1 if dx > 0 else -1
+        if ry == 0 and dy != 0:
+            ry = 1 if dy > 0 else -1
+        rel_move(rx, ry)
+        time.sleep(0.05)
+        nx, ny = pos()
+        if rx and (nx - cx) * rx > 0:
+            gx = max(0.2, min(8.0, (nx - cx) / rx))
+        if ry and (ny - cy) * ry > 0:
+            gy = max(0.2, min(8.0, (ny - cy) / ry))
+        cx, cy = nx, ny
+    return cx, cy
+
+
+# ydotool 的按钮编码：0x00 左 / 0x01 右 / 0x02 中，0x40 = 按下，0x80 = 抬起，组合即完整点击
+BUTTONS = {"l": 0x00, "r": 0x01, "m": 0x02}
+
+
+def click(button: str = "l", repeat: int = 1) -> None:
+    guard()
+    run(["ydotool", "click", f"--repeat={repeat}", f"0x{0xC0 | BUTTONS[button]:02X}"])
+
+
+def button(button: str, down: bool) -> None:
+    code = (0x40 if down else 0x80) | BUTTONS[button]
+    run(["ydotool", "click", f"0x{code:02X}"])
+
+
+# ---------------------------------------------------------------- 键盘
+
+KEYMAP = {
+    "esc": 1, "escape": 1, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8,
+    "8": 9, "9": 10, "0": 11, "minus": 12, "equal": 13, "backspace": 14, "tab": 15,
+    "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24,
+    "p": 25, "leftbrace": 26, "rightbrace": 27, "enter": 28, "return": 28, "ctrl": 29,
+    "control": 29, "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36,
+    "k": 37, "l": 38, "semicolon": 39, "apostrophe": 40, "grave": 41, "shift": 42,
+    "backslash": 43, "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+    "comma": 51, "dot": 52, "period": 52, "slash": 53, "alt": 56, "space": 57,
+    "capslock": 58, "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
+    "f7": 65, "f8": 66, "f9": 67, "f10": 68, "f11": 87, "f12": 88, "home": 102,
+    "up": 103, "pageup": 104, "left": 105, "right": 106, "end": 107, "down": 108,
+    "pagedown": 109, "insert": 110, "delete": 111, "del": 111, "super": 125,
+    "meta": 125, "win": 125, "menu": 127,
+}
+
+
+def key_codes(combo: str) -> list[int]:
+    codes = []
+    for part in combo.replace(" ", "").split("+"):
+        k = part.lower()
+        if k in KEYMAP:
+            codes.append(KEYMAP[k])
+        elif len(k) == 1:
+            raise SystemExit(f"! 未知按键: {part}")
+        else:
+            raise SystemExit(f"! 未知按键: {part}（可用: {', '.join(sorted(KEYMAP))}）")
+    seq = [f"{c}:1" for c in codes] + [f"{c}:0" for c in reversed(codes)]
+    return seq
+
+
+def press(combo: str) -> None:
+    guard()
+    run(["ydotool", "key", *key_codes(combo)])
+
+
+def type_text(text: str, delay: int = 12) -> None:
+    """ASCII 走 uinput 敲键；含非 ASCII 走剪贴板 + ctrl+v（ydotool 打不了中文）。"""
+    guard()
+    if text.isascii():
+        run(["ydotool", "type", "--key-delay", str(delay), "--", text])
+        return
+    old = run(["wl-paste", "-n"], check=False).stdout
+    p = subprocess.run(["wl-copy"], input=text, text=True, env=ENV)
+    if p.returncode != 0:
+        raise SystemExit("! wl-copy 失败")
+    time.sleep(0.08)
+    press("ctrl+v")
+    time.sleep(0.15)
+    if old:
+        subprocess.run(["wl-copy"], input=old, text=True, env=ENV)
+
+
+# ---------------------------------------------------------------- 截图
+
+def draw_grid(img, origin: tuple[int, int], sx: float, sy: float, step: int):
+    """在截图上画逻辑坐标网格：线间距 step 逻辑像素，标号写逻辑坐标。"""
+    from PIL import ImageDraw
+
+    d = ImageDraw.Draw(img, "RGBA")
+    ox, oy = origin
+    x0 = -(-ox // step) * step      # 第一个 >= origin 的整数倍
+    y0 = -(-oy // step) * step
+    while (x0 - ox) * sx <= img.width:
+        px = (x0 - ox) * sx
+        d.line([(px, 0), (px, img.height)], fill=(90, 200, 255, 70), width=1)
+        d.text((px + 2, 1), str(x0), fill=(120, 220, 255, 220))
+        x0 += step
+    while (y0 - oy) * sy <= img.height:
+        py = (y0 - oy) * sy
+        d.line([(0, py), (img.width, py)], fill=(90, 200, 255, 70), width=1)
+        d.text((1, py + 1), str(y0), fill=(120, 220, 255, 220))
+        y0 += step
+    return img
+
+
+def shot(kind: str, crop: str | None, width: int, out: str | None, grid: int | None = None) -> dict:
+    SHOT_DIR.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%H%M%S")
+    raw = Path(tempfile.gettempdir()) / f"cu_raw_{ts}.png"
+    args = ["spectacle", "-b", "-n"]
+    args += ["-a"] if kind == "window" else ["-f"]
+    args += ["-o", str(raw)]
+    run(args, timeout=60)
+    if not raw.exists():
+        raise SystemExit("! spectacle 没有产出文件")
+
+    from PIL import Image
+
+    img = Image.open(raw).convert("RGB")
+    lw, lh = screen_geometry()
+    sx, sy = img.width / lw, img.height / lh
+
+    origin = (0, 0)
+    if kind == "window":
+        aw = next((w for w in windows() if w["active"]), None)
+        if aw:
+            origin = (aw["x"], aw["y"])
+            sx, sy = img.width / aw["w"], img.height / aw["h"]
+            lw, lh = aw["w"], aw["h"]
+
+    if crop:
+        x, y, w, h = (int(v) for v in crop.split(","))
+        box = (int(x * sx), int(y * sy), int((x + w) * sx), int((y + h) * sy))
+        box = (max(0, box[0]), max(0, box[1]), min(img.width, box[2]), min(img.height, box[3]))
+        img = img.crop(box)
+        origin = (x, y)
+        lw = w
+
+    if img.width > width:
+        img = img.resize((width, max(1, round(img.height * width / img.width))), Image.LANCZOS)
+
+    if grid:
+        gsx = img.width / (lw if kind != "window" else max(1, lw))
+        draw_grid(img, origin, gsx, gsx, grid)
+
+    dest = Path(out) if out else SHOT_DIR / f"shot_{ts}.jpg"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    img.save(dest, quality=86, optimize=True)
+    try:
+        raw.unlink()
+    except OSError:
+        pass
+
+    scale = lw / img.width if img.width else 1.0
+    if kind == "window":
+        # 窗口截图带阴影边距，和窗口逻辑尺寸不是等比，坐标映射不可靠
+        return {
+            "path": str(dest),
+            "image": {"w": img.width, "h": img.height},
+            "window": {"x": origin[0], "y": origin[1], "w": lw, "h": lh},
+            "note": "窗口截图只用于读内容；要点击请用整屏截图或 --crop",
+        }
+    return {
+        "path": str(dest),
+        "image": {"w": img.width, "h": img.height},
+        "logical_screen": {"w": lw, "h": lh},
+        "origin": {"x": origin[0], "y": origin[1]},
+        "scale": round(scale, 4),
+        "hint": "logical_x = origin.x + image_x * scale, logical_y = origin.y + image_y * scale",
+    }
+
+
+# ---------------------------------------------------------------- 子命令
+
+def cmd_windows(a) -> None:
+    ws = windows()
+    if a.pattern:
+        rx = re.compile(a.pattern, re.I)
+        ws = [w for w in ws if rx.search(w["title"]) or rx.search(w["cls"])]
+    ws.sort(key=lambda w: (not w["active"], w["minimized"], w["cls"]))
+    if a.json:
+        print(json.dumps(ws[: a.limit], ensure_ascii=False, indent=1))
+        return
+    print(f"{'id':38} {'class':26} {'geometry':>18}  title")
+    for w in ws[: a.limit]:
+        geo = f"{w['x']},{w['y']} {w['w']}x{w['h']}"
+        flags = ("*" if w["active"] else " ") + ("m" if w["minimized"] else " ")
+        print(f"{w['id']:38} {w['cls'][:26]:26} {geo:>18} {flags} {w['title'][:60]}")
+
+
+def cmd_active(a) -> None:
+    print(json.dumps(next((w for w in windows() if w["active"]), None), ensure_ascii=False))
+
+
+def cmd_focus(a) -> None:
+    rx = re.compile(a.pattern, re.I)
+    matches = [w for w in windows() if rx.search(w["title"]) or rx.search(w["cls"])]
+    if not matches:
+        raise SystemExit(f"! 没有匹配 {a.pattern!r} 的窗口")
+    w = matches[0]
+    for _ in range(12):
+        kd("windowactivate", w["id"])
+        time.sleep(0.15)
+        if any(x["active"] and x["id"] == w["id"] for x in windows()):
+            print(json.dumps(w, ensure_ascii=False))
+            return
+    raise SystemExit(f"! 激活失败（KWin 防抢焦点？）：{w['title']}")
+
+
+def cmd_pos(a) -> None:
+    x, y = pos()
+    print(f"{x} {y}")
+
+
+def cmd_move(a) -> None:
+    x, y = move_to(a.x, a.y, tol=a.tol)
+    print(f"{x} {y}")
+
+
+def cmd_click(a) -> None:
+    if a.x is not None:
+        x, y = move_to(a.x, a.y, tol=a.tol)
+        if a.x is not None and (abs(x - a.x) > 4 or abs(y - a.y) > 4):
+            print(f"! 落点偏差 x={x} y={y}（目标 {a.x},{a.y}）", file=sys.stderr)
+    click(a.button, a.repeat)
+    print(f"click {a.button} at {pos()}")
+
+
+def cmd_drag(a) -> None:
+    move_to(a.x1, a.y1)
+    button(a.button, True)
+    time.sleep(0.1)
+    move_to(a.x2, a.y2)
+    time.sleep(0.1)
+    button(a.button, False)
+    print("ok")
+
+
+def cmd_scroll(a) -> None:
+    step = "120" if a.direction == "down" else "-120"
+    axis = "-x" if a.horizontal else "-y"
+    run(["ydotool", "mousemove", "--wheel", axis, step, "--repeat", str(abs(a.amount))])
+
+
+def cmd_type(a) -> None:
+    type_text(a.text, a.delay)
+    print("ok")
+
+
+def cmd_key(a) -> None:
+    press(a.combo)
+    print("ok")
+
+
+def cmd_shot(a) -> None:
+    meta = shot(a.kind, a.crop, a.width, a.out, a.grid)
+    sidecar = Path(meta["path"] + ".json")
+    sidecar.write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    meta["meta"] = str(sidecar)
+    print(json.dumps(meta, ensure_ascii=False))
+
+
+def load_meta(path: str) -> dict:
+    return json.loads(Path(path).read_text())
+
+
+def img_to_logical(meta: dict, ix: float, iy: float) -> tuple[int, int]:
+    o, s = meta["origin"], meta["scale"]
+    return round(o["x"] + ix * s), round(o["y"] + iy * s)
+
+
+def cmd_at(a) -> None:
+    print(*img_to_logical(load_meta(a.meta), a.ix, a.iy))
+
+
+def cmd_imgclick(a) -> None:
+    x, y = img_to_logical(load_meta(a.meta), a.ix, a.iy)
+    x, y = move_to(x, y, tol=a.tol)
+    click(a.button, a.repeat)
+    print(f"click {a.button} at logical {x},{y}")
+
+
+def cmd_clip(a) -> None:
+    if a.set is not None:
+        subprocess.run(["wl-copy"], input=a.set, text=True, env=ENV)
+        print("ok")
+    else:
+        print(run(["wl-paste", "-n"], check=False).stdout, end="")
+
+
+def cmd_kwin(a) -> None:
+    print(kd("kwinscript", "--inline", a.js))
+
+
+def cmd_env(a) -> None:
+    print(json.dumps({k: ENV.get(k) for k in
+                      ("XDG_SESSION_TYPE", "WAYLAND_DISPLAY", "DISPLAY", "XDG_RUNTIME_DIR")},
+                     ensure_ascii=False))
+    print("kdotool :", KDOTOOL, "存在" if KDOTOOL.exists() else "缺失")
+    print("ydotool :", shutil.which("ydotool", path=ENV.get("PATH")) or "缺失")
+    print("label   :", run(["ydotool", "debug"], check=False).stdout.strip() or "-")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="cu", description="computer-use helper (KDE Plasma 6 Wayland)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("shot", help="截图（默认整屏，自动缩放）")
+    s.add_argument("--kind", choices=["screen", "window"], default="screen")
+    s.add_argument("--crop", help="逻辑坐标裁剪 x,y,w,h")
+    s.add_argument("--width", type=int, default=1600)
+    s.add_argument("--grid", type=int, help="叠加逻辑坐标网格（如 100）")
+    s.add_argument("-o", "--out")
+    s.set_defaults(fn=cmd_shot)
+
+    s = sub.add_parser("at", help="把截图里的像素坐标换算成逻辑坐标")
+    s.add_argument("meta", help="cu shot 输出的 JSON 文件")
+    s.add_argument("ix", type=float)
+    s.add_argument("iy", type=float)
+    s.set_defaults(fn=cmd_at)
+
+    s = sub.add_parser("imgclick", help="按截图坐标点击（自动换算）")
+    s.add_argument("meta")
+    s.add_argument("ix", type=float)
+    s.add_argument("iy", type=float)
+    s.add_argument("--button", choices=list(BUTTONS), default="l")
+    s.add_argument("--repeat", type=int, default=1)
+    s.add_argument("--tol", type=int, default=2)
+    s.set_defaults(fn=cmd_imgclick)
+
+    s = sub.add_parser("windows", help="列出窗口")
+    s.add_argument("pattern", nargs="?")
+    s.add_argument("--limit", type=int, default=25)
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_windows)
+
+    s = sub.add_parser("active", help="当前活动窗口")
+    s.set_defaults(fn=cmd_active)
+
+    s = sub.add_parser("focus", help="按标题/类名激活窗口")
+    s.add_argument("pattern")
+    s.set_defaults(fn=cmd_focus)
+
+    s = sub.add_parser("pos", help="鼠标位置")
+    s.set_defaults(fn=cmd_pos)
+
+    s = sub.add_parser("move", help="移动鼠标到逻辑坐标")
+    s.add_argument("x", type=int)
+    s.add_argument("y", type=int)
+    s.add_argument("--tol", type=int, default=2)
+    s.set_defaults(fn=cmd_move)
+
+    s = sub.add_parser("click", help="点击（可带坐标）")
+    s.add_argument("x", type=int, nargs="?")
+    s.add_argument("y", type=int, nargs="?")
+    s.add_argument("--button", choices=list(BUTTONS), default="l")
+    s.add_argument("--repeat", type=int, default=1)
+    s.add_argument("--tol", type=int, default=2)
+    s.set_defaults(fn=cmd_click)
+
+    s = sub.add_parser("drag", help="拖拽")
+    s.add_argument("x1", type=int); s.add_argument("y1", type=int)
+    s.add_argument("x2", type=int); s.add_argument("y2", type=int)
+    s.add_argument("--button", choices=list(BUTTONS), default="l")
+    s.set_defaults(fn=cmd_drag)
+
+    s = sub.add_parser("scroll", help="滚轮")
+    s.add_argument("amount", type=int, nargs="?", default=3)
+    s.add_argument("--direction", choices=["up", "down"], default="down")
+    s.add_argument("--horizontal", action="store_true")
+    s.set_defaults(fn=cmd_scroll)
+
+    s = sub.add_parser("type", help="输入文本（非 ASCII 走剪贴板）")
+    s.add_argument("text")
+    s.add_argument("--delay", type=int, default=12)
+    s.set_defaults(fn=cmd_type)
+
+    s = sub.add_parser("key", help="按键/组合键，如 ctrl+shift+t")
+    s.add_argument("combo")
+    s.set_defaults(fn=cmd_key)
+
+    s = sub.add_parser("clip", help="读/写剪贴板")
+    s.add_argument("--set")
+    s.set_defaults(fn=cmd_clip)
+
+    s = sub.add_parser("kwin", help="直接执行 KWin 脚本（逃生口）")
+    s.add_argument("js")
+    s.set_defaults(fn=cmd_kwin)
+
+    s = sub.add_parser("env", help="自检")
+    s.set_defaults(fn=cmd_env)
+
+    a = p.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

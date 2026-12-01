@@ -1,0 +1,9 @@
+# python
+__pycache__/
+*.pyc
+
+# screenshots / runtime artifacts
+/tmp/
+*.jpg
+*.png
+!scripts/calib.html
