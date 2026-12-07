@@ -1,3 +1,5 @@
+[English](README.md) · [简体中文](README.zh-CN.md)
+
 # opencode-computer-use-kde
 
 KDE Plasma 6 / Wayland computer-use skill for AI agents (OpenCode, Claude Code, Codex).
